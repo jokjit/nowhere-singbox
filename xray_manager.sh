@@ -12,6 +12,7 @@ XRAY_BIN="/usr/local/bin/xray"
 XRAY_DIR="/usr/local/etc/xray"
 XRAY_CONFIG="${XRAY_DIR}/config.json"
 XRAY_METADATA="${XRAY_DIR}/metadata.json"
+XRAY_REALITY_SNI_CANDIDATES_FILE="${XRAY_DIR}/reality-sni-candidates.txt"
 XRAY_RUN_DIR="/run/singboxlite"
 XRAY_PID_FILE="${XRAY_RUN_DIR}/xray.pid"
 XRAY_LEGACY_PID_FILE="/run/xray/xray.pid"
@@ -1026,6 +1027,153 @@ _build_reality_stream() {
         }'
 }
 
+_xray_resolve_reality_ips() {
+    local host="${1#\[}" response type
+    host="${host%\]}"
+    [ -n "$host" ] || return 1
+
+    if command -v getent >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        timeout 5 getent ahosts "$host" 2>/dev/null | awk '$1 ~ /^[0-9A-Fa-f:.]+$/ && !seen[$1]++ { print $1 }' | sed -n '1,8p'
+    fi
+
+    # Fall back to DNS-over-HTTPS where getent/ahosts is unavailable (for example, minimal Alpine installs).
+    if ! command -v getent >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+        command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+        for type in A AAAA; do
+            response=$(timeout 5 curl -fsS --connect-timeout 2 --max-time 4 \
+                --get --data-urlencode "name=$host" --data "type=$type" \
+                -H 'accept: application/dns-json' 'https://cloudflare-dns.com/dns-query' 2>/dev/null) || continue
+            printf '%s\n' "$response" | jq -r '.Answer[]? | select(.type == 1 or .type == 28) | .data' 2>/dev/null
+        done | awk 'NF && !seen[$0]++' | sed -n '1,8p'
+    fi
+}
+
+_xray_reality_asns_for_ip() {
+    local ip="$1" response
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    response=$(timeout 5 curl -fsS --connect-timeout 2 --max-time 4 \
+        --get --data-urlencode "resource=$ip" \
+        'https://stat.ripe.net/data/network-info/data.json' 2>/dev/null) || return 1
+    printf '%s\n' "$response" | jq -r '.data.asns[]? | tostring | sub("^AS"; "") | select(test("^[0-9]+$"))' 2>/dev/null
+}
+
+_xray_is_valid_reality_sni_domain() {
+    [[ "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
+}
+
+_select_xray_reality_sni() {
+    local target="$1" input source candidate normalized ip asn matched_asn choice
+    local default_sni="www.amd.com"
+    local -a sources=() parsed=() candidates=() target_ips=() target_asns=() candidate_ips=() candidate_asns=() matches=() match_asns=()
+
+    if [ -n "${XRAY_REALITY_SNI_CANDIDATES:-}" ]; then
+        sources+=("$XRAY_REALITY_SNI_CANDIDATES")
+    fi
+    if [ -f "$XRAY_REALITY_SNI_CANDIDATES_FILE" ]; then
+        while IFS= read -r source || [ -n "$source" ]; do
+            sources+=("$source")
+        done < "$XRAY_REALITY_SNI_CANDIDATES_FILE"
+        read -r -p "输入额外的 SNI 候选域名（逗号或空格分隔，可留空）: " input || input=""
+    else
+        read -r -p "输入待检测的 SNI 候选域名（逗号或空格分隔；留空使用默认 ${default_sni}）: " input || input=""
+    fi
+    sources+=("$input")
+
+    for source in "${sources[@]}"; do
+        source="${source%%#*}"
+        source="${source//,/ }"
+        source="${source//;/ }"
+        read -r -a parsed <<< "$source"
+        for candidate in "${parsed[@]}"; do
+            normalized="${candidate,,}"
+            _xray_is_valid_reality_sni_domain "$normalized" || continue
+            local duplicate=false existing
+            for existing in "${candidates[@]}"; do
+                [ "$existing" = "$normalized" ] && duplicate=true && break
+            done
+            [ "$duplicate" = true ] && continue
+            candidates+=("$normalized")
+            if [ "${#candidates[@]}" -ge 16 ]; then
+                _warn "候选 SNI 最多检测 16 个，已忽略其余项目。"
+                break 2
+            fi
+        done
+    done
+
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        _info "没有可检测的候选域名，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    mapfile -t target_ips < <(_xray_resolve_reality_ips "$target")
+    if [ "${#target_ips[@]}" -eq 0 ]; then
+        _warn "无法解析服务器地址 ${target}，跳过 ASN 检测并使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+    for ip in "${target_ips[@]}"; do
+        while IFS= read -r asn; do
+            [ -n "$asn" ] || continue
+            local duplicate=false existing
+            for existing in "${target_asns[@]}"; do
+                [ "$existing" = "$asn" ] && duplicate=true && break
+            done
+            [ "$duplicate" = true ] || target_asns+=("$asn")
+        done < <(_xray_reality_asns_for_ip "$ip")
+    done
+    if [ "${#target_asns[@]}" -eq 0 ]; then
+        _warn "无法查询服务器 IP 的 ASN，跳过筛选并使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    _info "服务器 ASN：$(printf 'AS%s ' "${target_asns[@]}")；正在检测候选域名。"
+    for candidate in "${candidates[@]}"; do
+        mapfile -t candidate_ips < <(_xray_resolve_reality_ips "$candidate")
+        candidate_asns=()
+        for ip in "${candidate_ips[@]}"; do
+            while IFS= read -r asn; do
+                [ -n "$asn" ] || continue
+                local duplicate=false existing
+                for existing in "${candidate_asns[@]}"; do
+                    [ "$existing" = "$asn" ] && duplicate=true && break
+                done
+                [ "$duplicate" = true ] || candidate_asns+=("$asn")
+            done < <(_xray_reality_asns_for_ip "$ip")
+        done
+        for asn in "${candidate_asns[@]}"; do
+            for existing in "${target_asns[@]}"; do
+                if [ "$asn" = "$existing" ]; then
+                    matches+=("$candidate")
+                    match_asns+=("$asn")
+                    break 2
+                fi
+            done
+        done
+        _info "候选 ${candidate}：$(if [ "${#candidate_asns[@]}" -gt 0 ]; then printf 'AS%s ' "${candidate_asns[@]}"; else printf 'ASN 未知'; fi)"
+    done
+
+    if [ "${#matches[@]}" -eq 0 ]; then
+        _warn "没有查到同 ASN 的候选域名，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    _success "找到同 ASN 的 SNI 候选："
+    for ((i = 0; i < ${#matches[@]}; i++)); do
+        printf '  %d) %s (AS%s)\n' "$((i + 1))" "${matches[$i]}" "${match_asns[$i]}" >&2
+    done
+    printf '  0) %s（保底）\n' "$default_sni" >&2
+    read -r -p "请选择 SNI [0]: " choice || choice=""
+    if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "$choice" -le "${#matches[@]}" ]; then
+        printf '%s\n' "${matches[$((choice - 1))]}"
+    else
+        [ -z "$choice" ] || [ "$choice" = "0" ] || _warn "选择无效，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+    fi
+}
+
 # 通用端口输入循环
 _input_port() {
     local port=""
@@ -1089,9 +1237,8 @@ _add_vless_reality_vision() {
     node_ip=${custom_ip:-$server_ip}
 
     local port=$(_input_port)
-    local sni="www.amd.com"
-    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
-    sni=${custom_sni:-www.amd.com}
+    local sni
+    sni=$(_select_xray_reality_sni "$node_ip") || return 1
 
     local default_name="X-VLESS-TCP-REALITY-VISION-${port}"
     read -p "请输入节点名称 (默认: ${default_name}): " custom_name
@@ -1178,9 +1325,8 @@ _add_vless_grpc_reality() {
     node_ip=${custom_ip:-$server_ip}
 
     local port=$(_input_port)
-    local sni="www.amd.com"
-    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
-    sni=${custom_sni:-www.amd.com}
+    local sni
+    sni=$(_select_xray_reality_sni "$node_ip") || return 1
 
     local service_name="grpc"
     read -p "请输入 gRPC serviceName (默认: grpc): " custom_svc
@@ -1233,9 +1379,8 @@ _add_vless_xhttp_reality() {
     node_ip=${custom_ip:-$server_ip}
 
     local port=$(_input_port)
-    local sni="www.amd.com" custom_sni
-    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
-    sni=${custom_sni:-$sni}
+    local sni
+    sni=$(_select_xray_reality_sni "$node_ip") || return 1
 
     local path="/$(openssl rand -hex 6)" custom_path
     read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
@@ -1295,9 +1440,8 @@ _add_trojan_xhttp_reality() {
     node_ip=${custom_ip:-$server_ip}
 
     local port=$(_input_port)
-    local sni="www.amd.com"
-    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
-    sni=${custom_sni:-www.amd.com}
+    local sni
+    sni=$(_select_xray_reality_sni "$node_ip") || return 1
 
     local path="/$(openssl rand -hex 6)"
     read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
@@ -1346,9 +1490,8 @@ _add_trojan_grpc_reality() {
     node_ip=${custom_ip:-$server_ip}
 
     local port=$(_input_port)
-    local sni="www.amd.com"
-    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
-    sni=${custom_sni:-www.amd.com}
+    local sni
+    sni=$(_select_xray_reality_sni "$node_ip") || return 1
 
     local service_name="trojan-grpc"
     read -p "请输入 gRPC serviceName (默认: trojan-grpc): " custom_svc
