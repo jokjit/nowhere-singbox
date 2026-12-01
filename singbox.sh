@@ -5253,6 +5253,160 @@ _add_anytls() {
     [ "$created" = true ]
 }
 
+_resolve_reality_sni_ips() {
+    local host="${1#\[}" response type
+    host="${host%\]}"
+    [ -n "$host" ] || return 1
+
+    if [[ "$host" =~ ^[0-9]+(\.[0-9]+){3}$ || "$host" =~ ^[0-9a-fA-F:.]*:[0-9a-fA-F:.]+$ ]]; then
+        printf '%s\n' "$host"
+        return 0
+    fi
+
+    if command -v getent >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        response=$(timeout 5 getent ahosts "$host" 2>/dev/null | awk '$1 ~ /^[0-9A-Fa-f:.]+$/ && !seen[$1]++ { print $1 }' | sed -n '1,8p')
+        if [ -n "$response" ]; then
+            printf '%s\n' "$response"
+            return 0
+        fi
+    fi
+
+    # Minimal systems may lack getent ahosts.
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+    for type in A AAAA; do
+        response=$(curl -fsS --connect-timeout 2 --max-time 4 \
+            --get --data-urlencode "name=$host" --data "type=$type" \
+            -H 'accept: application/dns-json' 'https://cloudflare-dns.com/dns-query' 2>/dev/null) || continue
+        printf '%s\n' "$response" | jq -r '.Answer[]? | select(.type == 1 or .type == 28) | .data' 2>/dev/null
+    done | awk 'NF && !seen[$0]++' | sed -n '1,8p'
+}
+
+_reality_sni_asns_for_ip() {
+    local ip="$1" response
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+    response=$(curl -fsS --connect-timeout 2 --max-time 4 \
+        --get --data-urlencode "resource=$ip" \
+        'https://stat.ripe.net/data/network-info/data.json' 2>/dev/null) || return 1
+    printf '%s\n' "$response" | jq -r '.data.asns[]? | tostring | sub("^AS"; "") | select(test("^[0-9]+$"))' 2>/dev/null
+}
+
+_is_valid_reality_sni_domain() {
+    [[ "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
+}
+
+_select_reality_sni() {
+    local target="$1" input source candidate normalized ip asn choice i
+    local default_sni="$DEFAULT_SNI"
+    local -a sources=() parsed=() candidates=() target_ips=() target_asns=() candidate_ips=() candidate_asns=() matches=() match_asns=()
+
+    if [ -n "${SINGBOX_REALITY_SNI_CANDIDATES:-}" ]; then
+        sources+=("$SINGBOX_REALITY_SNI_CANDIDATES")
+    fi
+    if [ -f "${SINGBOX_DIR}/reality-sni-candidates.txt" ]; then
+        while IFS= read -r source || [ -n "$source" ]; do
+            sources+=("$source")
+        done < "${SINGBOX_DIR}/reality-sni-candidates.txt"
+        read -r -p "输入额外的 SNI 候选域名（逗号或空格分隔，可留空）: " input || input=""
+    else
+        read -r -p "输入待检测的 SNI 候选域名（逗号或空格分隔；留空使用默认 ${default_sni}）: " input || input=""
+    fi
+    sources+=("$input")
+
+    for source in "${sources[@]}"; do
+        source="${source%%#*}"
+        source="${source//,/ }"
+        source="${source//;/ }"
+        read -r -a parsed <<< "$source"
+        for candidate in "${parsed[@]}"; do
+            normalized="${candidate,,}"
+            _is_valid_reality_sni_domain "$normalized" || continue
+            local duplicate=false existing
+            for existing in "${candidates[@]}"; do
+                [ "$existing" = "$normalized" ] && duplicate=true && break
+            done
+            [ "$duplicate" = true ] && continue
+            candidates+=("$normalized")
+            if [ "${#candidates[@]}" -ge 16 ]; then
+                _warn "候选 SNI 最多检测 16 个，已忽略其余项目。"
+                break 2
+            fi
+        done
+    done
+
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        _info "没有可检测的候选域名，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    mapfile -t target_ips < <(_resolve_reality_sni_ips "$target")
+    if [ "${#target_ips[@]}" -eq 0 ]; then
+        _warn "无法解析服务器地址 ${target}，跳过 ASN 检测并使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+    for ip in "${target_ips[@]}"; do
+        while IFS= read -r asn; do
+            [ -n "$asn" ] || continue
+            local duplicate=false existing
+            for existing in "${target_asns[@]}"; do
+                [ "$existing" = "$asn" ] && duplicate=true && break
+            done
+            [ "$duplicate" = true ] || target_asns+=("$asn")
+        done < <(_reality_sni_asns_for_ip "$ip")
+    done
+    if [ "${#target_asns[@]}" -eq 0 ]; then
+        _warn "无法查询服务器 IP 的 ASN，跳过筛选并使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    _info "服务器 ASN：$(printf 'AS%s ' "${target_asns[@]}")；正在检测候选域名。"
+    for candidate in "${candidates[@]}"; do
+        mapfile -t candidate_ips < <(_resolve_reality_sni_ips "$candidate")
+        candidate_asns=()
+        for ip in "${candidate_ips[@]}"; do
+            while IFS= read -r asn; do
+                [ -n "$asn" ] || continue
+                local duplicate=false existing
+                for existing in "${candidate_asns[@]}"; do
+                    [ "$existing" = "$asn" ] && duplicate=true && break
+                done
+                [ "$duplicate" = true ] || candidate_asns+=("$asn")
+            done < <(_reality_sni_asns_for_ip "$ip")
+        done
+        for asn in "${candidate_asns[@]}"; do
+            for existing in "${target_asns[@]}"; do
+                if [ "$asn" = "$existing" ]; then
+                    matches+=("$candidate")
+                    match_asns+=("$asn")
+                    break 2
+                fi
+            done
+        done
+        _info "候选 ${candidate}：$(if [ "${#candidate_asns[@]}" -gt 0 ]; then printf 'AS%s ' "${candidate_asns[@]}"; else printf 'ASN 未知'; fi)"
+    done
+
+    if [ "${#matches[@]}" -eq 0 ]; then
+        _warn "没有查到同 ASN 的候选域名，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+        return 0
+    fi
+
+    _success "找到同 ASN 的 SNI 候选："
+    for ((i = 0; i < ${#matches[@]}; i++)); do
+        printf '  %d) %s (AS%s)\n' "$((i + 1))" "${matches[$i]}" "${match_asns[$i]}" >&2
+    done
+    printf '  0) %s（保底）\n' "$default_sni" >&2
+    read -r -p "请选择 SNI [0]: " choice || choice=""
+    if [[ "$choice" =~ ^[1-9][0-9]?$ ]] && [ "$choice" -le "${#matches[@]}" ]; then
+        printf '%s\n' "${matches[$((choice - 1))]}"
+    else
+        [ -z "$choice" ] || [ "$choice" = "0" ] || _warn "选择无效，使用保底 SNI：${default_sni}"
+        printf '%s\n' "$default_sni"
+    fi
+}
+
 _add_vless_reality() {
     [ -z "$server_ip" ] && server_ip=$(_get_ip)
     local node_ip="${server_ip}"
@@ -5263,17 +5417,14 @@ _add_vless_reality() {
 
     if [ "$BATCH_MODE" = "true" ]; then
         port="$BATCH_PORT"
-        # 批量模式变量预加载，增加多层保底，防止变量泄露
-        server_name=$(echo "${BATCH_SNI}" | xargs)
-        [[ -z "$server_name" ]] && server_name="$DEFAULT_SNI"
+        server_name="${batch_reality_sni:-$DEFAULT_SNI}"
         name="Batch-VLESS-TCP-Reality-Vision-${port}"
         # 批量模式下如果不显式指定，可能丢失 IP，此处进行双重保险
         [ -z "$node_ip" ] && node_ip="$server_ip"
     else
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         node_ip=${custom_ip:-$server_ip}
-        read -p "请输入伪装域名 (默认: www.amd.com): " camouflage_domain
-        server_name=${camouflage_domain:-"www.amd.com"}
+        server_name=$(_select_reality_sni "$node_ip") || return 1
         while true; do
             read -p "请输入监听端口: " port
             [[ -z "$port" ]] && _error "端口不能为空" && continue
@@ -9125,6 +9276,7 @@ _batch_create_nodes() {
     local proto_count=0
     local has_complex=false
     local has_sni_req=false
+    local has_reality=false batch_reality_sni
     local has_hy2=false
     local has_ss=false
     local has_nowhere=false
@@ -9146,7 +9298,8 @@ _batch_create_nodes() {
             ((ss_occurences++))
         fi
         [[ "$pid" =~ ^(6|8)$ ]] && has_complex=true
-        [[ "$pid" =~ ^(1|4|5|6|7|11)$ ]] && has_sni_req=true
+        [[ "$pid" == "1" ]] && has_reality=true
+        [[ "$pid" =~ ^(5|6|7|11)$ ]] && has_sni_req=true
         [[ "$pid" == "6" ]] && has_hy2=true
         [[ "$pid" == "11" ]] && has_nowhere=true
     done
@@ -9163,7 +9316,10 @@ _batch_create_nodes() {
     batch_ip=${custom_batch_ip:-$server_ip}
     export BATCH_IP="$batch_ip"
 
-    # 2.1 SNI 收集 (强制净化处理)
+    # 2.1 Reality 单独筛选，其他协议仍使用统一 SNI。
+    if [ "$has_reality" = true ]; then
+        batch_reality_sni=$(_select_reality_sni "$batch_ip") || return 1
+    fi
     export BATCH_SNI="$DEFAULT_SNI"
     if [ "$has_sni_req" = true ]; then
         read -p "请输入统一伪装域名 (SNI) [默认: $BATCH_SNI]: " input_sni
