@@ -103,4 +103,80 @@ _add_nowhere >/dev/null
 jq -e '.inbounds[] | select(.tag == "Batch-Nowhere-24444") | .network == ["udp"]' "$CONFIG_FILE" >/dev/null
 jq -e '."Batch-Nowhere-24444".carrier == "udp"' "$METADATA_FILE" >/dev/null
 
-printf 'Nowhere source tests passed\n'
+# NTP failures are cached too; force can retry without touching user settings.
+(
+    CONFIG_FILE="$TEST_ROOT/time-config.json"
+    printf '%s\n' '{}' > "$CONFIG_FILE"
+    probes=0
+    reachable=false
+    _time_probe_ntp() {
+        probes=$((probes + 1))
+        "$reachable" || return 1
+        TIME_PROBE_SOURCE="$1"
+        TIME_PROBE_OFFSET=0
+    }
+    _time_prepare_ntp_config
+    [ "$probes" -eq 3 ]
+    jq -e '.ntp == {enabled:false}' "$CONFIG_FILE" >/dev/null
+    _time_prepare_ntp_config
+    [ "$probes" -eq 3 ]
+    reachable=true
+    _time_prepare_ntp_config --force
+    [ "$probes" -eq 4 ]
+    jq -e '.ntp.enabled and .ntp.server == "time.apple.com"' "$CONFIG_FILE" >/dev/null
+    _time_prepare_ntp_config
+    [ "$probes" -eq 4 ]
+    printf '%s\n' '{"ntp":{"enabled":false}}' > "$CONFIG_FILE"
+    _time_prepare_ntp_config --force
+    [ "$probes" -eq 4 ]
+    jq -e '.ntp == {enabled:false}' "$CONFIG_FILE" >/dev/null
+)
+
+# Exercise same-version replacement, no-op detection and partial rollback.
+(
+    SCRIPT_DIR="$TEST_ROOT/local"
+    remote="$TEST_ROOT/remote"
+    SELF_SCRIPT_PATH="$SCRIPT_DIR/singbox.sh"
+    mkdir -p "$SCRIPT_DIR" "$remote"
+    printf '#!/bin/bash\nexport SCRIPT_VERSION="%s"\nSINGBOX_FIXED_VERSION="nowhere-latest"\n' "$SCRIPT_VERSION" > "$remote/singbox.sh"
+    for script in advanced_relay.sh parser.sh xray_manager.sh; do
+        printf '#!/bin/bash\n# Original %s\n' "$script" > "$remote/$script"
+    done
+    cp -- "$remote/"*.sh "$SCRIPT_DIR/"
+    chmod 755 "$SCRIPT_DIR/"*.sh
+    _download_bash_script_atomic() { cp -- "$remote/$3" "$2"; }
+    _install_yq() { return 0; }
+    report=$(_update_script_locked 2>&1)
+    grep -Fq '四个脚本组件内容均无变化' <<< "$report"
+    grep -Fq '固定核心目标：nowhere-latest' <<< "$report"
+    printf '# Updated parser\n' >> "$remote/parser.sh"
+    report=$(_update_script_locked 2>&1)
+    grep -Fq '已替换组件：parser.sh' <<< "$report"
+    cmp -s "$remote/parser.sh" "$SCRIPT_DIR/parser.sh"
+    cp -- "$SELF_SCRIPT_PATH" "$TEST_ROOT/before-update.sh"
+    printf '# Changed main\n' >> "$remote/singbox.sh"
+    printf '# Changed relay\n' >> "$remote/advanced_relay.sh"
+    mv() {
+        if [[ "${*: -1}" == "$SCRIPT_DIR/advanced_relay.sh" ]]; then return 1; fi
+        command mv "$@"
+    }
+    if _update_script_locked >/dev/null 2>&1; then
+        printf 'script update unexpectedly succeeded\n' >&2
+        exit 1
+    fi
+    cmp -s "$TEST_ROOT/before-update.sh" "$SELF_SCRIPT_PATH"
+    grep -Fxq '# Original advanced_relay.sh' "$SCRIPT_DIR/advanced_relay.sh"
+)
+
+(
+    . "$SCRIPT_DIR/xray_manager.sh"
+    XRAY_CONFIG="$TEST_ROOT/xray-config.json"
+    printf '%s\n' '{"inbounds":[{"tag":"vless-ws-tls-in-443"},{"tag":"xray-vless-h2-8443"}]}' > "$XRAY_CONFIG"
+    [ "$(_xray_node_count)" -eq 1 ]
+    if _uninstall_xray >/dev/null 2>&1; then
+        printf 'uninstall unexpectedly allowed with Xray relay inbound\n' >&2
+        exit 1
+    fi
+)
+
+printf 'Nowhere and upstream sync source tests passed\n'
