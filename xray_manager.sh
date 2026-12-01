@@ -4,7 +4,7 @@ umask 077
 # xray_manager.sh — Xray-core 节点管理子脚本
 # 与 singbox.sh 共存，共享 clash.yaml
 # ============================================================
-XRAY_SCRIPT_VERSION="3.1.3"
+XRAY_SCRIPT_VERSION="3.1.6"
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 # --- 路径定义 ---
@@ -290,6 +290,107 @@ _xray_atomic_modify_yaml() {
             rm -f -- "$tmp"
             return 1
         fi
+}
+
+# Xray 可以独立于 sing-box 安装；首次使用时也必须准备共享客户端配置。
+# 模板与 singbox.sh 的 _initialize_config_files 保持一致，已有配置绝不覆盖。
+_ensure_xray_clash_yaml() {
+    [ -s "$CLASH_YAML_FILE" ] && return 0
+    mkdir -p "$SINGBOX_DIR" || return 1
+    chmod 700 "$SINGBOX_DIR" 2>/dev/null || true
+
+    local tmp
+    tmp=$(mktemp "${CLASH_YAML_FILE}.tmp.XXXXXX") || return 1
+    if ! cat > "$tmp" <<'EOF'
+port: 7890
+socks-port: 7891
+mixed-port: 7892
+allow-lan: false
+bind-address: '*'
+mode: rule
+log-level: info
+ipv6: true
+find-process-mode: strict
+external-controller: '127.0.0.1:9090'
+profile:
+  store-selected: true
+  store-fake-ip: true
+unified-delay: true
+tcp-concurrent: true
+ntp:
+  enable: true
+  write-to-system: false
+  server: ntp.aliyun.com
+  port: 123
+  interval: 30
+dns:
+  enable: true
+  respect-rules: true
+  use-system-hosts: true
+  prefer-h3: false
+  listen: '0.0.0.0:1053'
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-hosts: true
+  fake-ip-filter:
+    - +.lan
+    - +.local
+    - localhost.ptlogin2.qq.com
+    - +.msftconnecttest.com
+    - +.msftncsi.com
+  nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+    - 'https://1.1.1.1/dns-query'
+    - 'https://dns.quad9.net/dns-query'
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  fallback:
+    - 'https://1.0.0.1/dns-query'
+    - 'https://9.9.9.10/dns-query'
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    ipcidr:
+      - 240.0.0.0/4
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+  dns-hijack:
+    - 'any:53'
+  device: SakuraiTunnel
+  endpoint-independent-nat: true
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies: []
+rules:
+  - GEOIP,PRIVATE,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - MATCH,节点选择
+EOF
+    then
+        rm -f -- "$tmp"
+        _error "无法创建共享 clash.yaml。"
+        return 1
+    fi
+    if ! "$YQ_BINARY" eval '.' "$tmp" >/dev/null 2>&1; then
+        rm -f -- "$tmp"
+        _error "共享 clash.yaml 模板校验失败。"
+        return 1
+    fi
+    chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$CLASH_YAML_FILE" || { rm -f -- "$tmp"; return 1; }
+    _success "共享 clash.yaml 已初始化。"
 }
 
 # --- Clash YAML 节点操作（使用 Xray 专用实现，避免继承父脚本的宽泛删除） ---
@@ -1027,7 +1128,7 @@ _add_vless_reality_vision() {
     local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --argjson p "$port" --arg u "$uuid" \
         --arg sn "$sni" --arg pk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" --arg f "$flow" \
         '{name:$n, type:"vless", server:$s, port:$p, uuid:$u, flow:$f, tls:true, servername:$sn,
-          "reality-opts":{"public-key":$pk, "short-id":$sid}, "client-fingerprint":"chrome", network:"tcp"}')
+          "reality-opts":{"public-key":$pk, "short-id":$sid, "support-x25519mlkem768":true}, "client-fingerprint":"chrome", network:"tcp"}')
     _xray_add_node_to_yaml "$proxy_json" || return 1
 
     # 分享链接
@@ -1036,6 +1137,32 @@ _add_vless_reality_vision() {
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
 
     _success "VLESS+TCP+Reality+Vision 节点 [${name}] 添加成功！"
+    echo -e "  ${YELLOW}分享链接:${NC} ${link}"
+}
+
+_add_vless_tcp() {
+    [ -n "$server_ip" ] || server_ip=$(_get_public_ip)
+    local node_ip="$server_ip" custom_ip port default_name custom_name name uuid tag inbound proxy_json link_ip link
+    _warn "纯 VLESS + TCP 不加密；v2rayN 使用新版 Xray 核心时会拒绝公网地址，请选 sing-box 核心或改用加密协议。"
+    read -r -p "请输入服务器IP (默认: ${server_ip}): " custom_ip || return 1
+    node_ip=${custom_ip:-$server_ip}
+    [[ -n "$node_ip" && "$node_ip" != *[[:space:]/?#@]* ]] || { _error "服务器地址无效"; return 1; }
+    port=$(_input_port) || return 1
+    default_name="X-VLESS-TCP-${port}"
+    read -r -p "请输入节点名称 (默认: ${default_name}): " custom_name || return 1
+    name=${custom_name:-$default_name}
+    uuid=$($XRAY_BIN uuid) || return 1
+    tag="xray-vless-tcp-${port}"
+    inbound=$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" \
+        '{tag:$tag,listen:"::",port:$port,protocol:"vless",settings:{clients:[{id:$uuid}],decryption:"none"},streamSettings:{network:"raw",security:"none"}}') || return 1
+    _xray_atomic_modify_json "$XRAY_CONFIG" ".inbounds += [$inbound]" || return 1
+    proxy_json=$(jq -n --arg n "$name" --arg s "$node_ip" --argjson p "$port" --arg u "$uuid" \
+        '{name:$n,type:"vless",server:$s,port:$p,uuid:$u,encryption:"none",tls:false,network:"tcp"}') || return 1
+    _xray_add_node_to_yaml "$proxy_json" || return 1
+    link_ip="$node_ip"; [[ "$node_ip" == *:* ]] && link_ip="[$node_ip]"
+    link="vless://${uuid}@${link_ip}:${port}?encryption=none&type=tcp#$(_url_encode "$name")"
+    _save_xray_meta "$tag" "$name" "$link" || return 1
+    _success "VLESS + TCP 节点 [${name}] 添加成功！"
     echo -e "  ${YELLOW}分享链接:${NC} ${link}"
 }
 
@@ -1083,7 +1210,7 @@ _add_vless_grpc_reality() {
     local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --argjson p "$port" --arg u "$uuid" \
         --arg sn "$sni" --arg pk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" --arg svc "$service_name" \
         '{name:$n, type:"vless", server:$s, port:$p, uuid:$u, tls:true, servername:$sn,
-          "reality-opts":{"public-key":$pk, "short-id":$sid}, "client-fingerprint":"chrome",
+          "reality-opts":{"public-key":$pk, "short-id":$sid, "support-x25519mlkem768":true}, "client-fingerprint":"chrome",
           network:"grpc", "grpc-opts":{"grpc-service-name":$svc}}')
     _xray_add_node_to_yaml "$proxy_json" || return 1
 
@@ -1092,6 +1219,67 @@ _add_vless_grpc_reality() {
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
 
     _success "VLESS+gRPC+Reality 节点 [${name}] 添加成功！"
+    echo -e "  ${YELLOW}分享链接:${NC} ${link}"
+}
+
+# ============================================================
+#              5. VLESS + XHTTP + Reality
+# ============================================================
+
+_add_vless_xhttp_reality() {
+    [ -z "$server_ip" ] && server_ip=$(_get_public_ip)
+    local node_ip="$server_ip" custom_ip
+    read -p "请输入服务器IP (默认: ${server_ip}): " custom_ip
+    node_ip=${custom_ip:-$server_ip}
+
+    local port=$(_input_port)
+    local sni="www.amd.com" custom_sni
+    read -p "请输入伪装域名 SNI (默认: www.amd.com): " custom_sni
+    sni=${custom_sni:-$sni}
+
+    local path="/$(openssl rand -hex 6)" custom_path
+    read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
+    path=${custom_path:-$path}
+    if [[ "$path" != /* || "$path" == *[[:space:]?#]* ]]; then
+        _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+        return 1
+    fi
+
+    local default_name="X-VLESS-XHTTP-Reality-${port}" custom_name
+    read -p "请输入节点名称 (默认: ${default_name}): " custom_name
+    local name=${custom_name:-$default_name}
+
+    local uuid
+    uuid=$($XRAY_BIN uuid) || return 1
+    _generate_reality_keys || return 1
+    local tag="xray-vless-xhttp-reality-${port}"
+    local link_ip="$node_ip"
+    [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
+
+    local stream inbound
+    stream=$(_build_reality_stream "xhttp" "$sni" "$REALITY_PRIVATE_KEY" "$REALITY_SHORT_ID") || return 1
+    stream=$(printf '%s' "$stream" | jq --arg p "$path" '. + {xhttpSettings: {path: $p}}') || return 1
+    inbound=$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --argjson stream "$stream" \
+        '{tag:$tag, listen:"::", port:$port, protocol:"vless",
+          settings:{clients:[{id:$uuid, flow:""}], decryption:"none"},
+          streamSettings:$stream}') || return 1
+    _xray_atomic_modify_json "$XRAY_CONFIG" ".inbounds += [$inbound]" || return 1
+
+    # XHTTP+Reality 默认使用 H2；Mihomo 需要显式开启混合密钥交换。
+    local proxy_json
+    proxy_json=$(jq -n --arg n "$name" --arg s "$node_ip" --argjson p "$port" --arg u "$uuid" \
+        --arg sn "$sni" --arg pk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" --arg pa "$path" \
+        '{name:$n, type:"vless", server:$s, port:$p, uuid:$u, encryption:"none",
+          tls:true, servername:$sn, alpn:["h2"], network:"xhttp", "client-fingerprint":"chrome",
+          "reality-opts":{"public-key":$pk, "short-id":$sid, "support-x25519mlkem768":true},
+          "xhttp-opts":{"path":$pa, "mode":"stream-one"}}') || return 1
+    _xray_add_node_to_yaml "$proxy_json" || return 1
+
+    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=xhttp&mode=auto&path=$(_url_encode "$path")&sni=$(_url_encode "$sni")&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
+    _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
+
+    _info "已写入 Mihomo YAML：H2 / stream-one / X25519MLKEM768；分享链接已附加兼容的扩展参数。"
+    _success "VLESS+XHTTP+Reality 节点 [${name}] 添加成功！"
     echo -e "  ${YELLOW}分享链接:${NC} ${link}"
 }
 
@@ -1190,7 +1378,7 @@ _add_trojan_grpc_reality() {
         --arg sn "$sni" --arg pk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" --arg svc "$service_name" \
         '{name:$n, type:"trojan", server:$s, port:$p, password:$pw, udp:true,
           sni:$sn, "skip-cert-verify":false,
-          "reality-opts":{"public-key":$pk, "short-id":$sid}, "client-fingerprint":"chrome",
+          "reality-opts":{"public-key":$pk, "short-id":$sid, "support-x25519mlkem768":true}, "client-fingerprint":"chrome",
           network:"grpc", "grpc-opts":{"grpc-service-name":$svc}}')
     _xray_add_node_to_yaml "$proxy_json" || return 1
 
@@ -1812,15 +2000,17 @@ _xray_add_node_menu() {
         echo -e "  ${YELLOW}[2]${NC} VLESS+gRPC+Reality"
         echo -e "  ${YELLOW}[3]${NC} Trojan+XHTTP+Reality"
         echo -e "  ${YELLOW}[4]${NC} Trojan+gRPC+Reality"
+        echo -e "  ${YELLOW}[5]${NC} VLESS+XHTTP+Reality"
         echo -e "  ${CYAN}  ── TLS 协议 (支持CF回源) ──${NC}"
-        echo -e "  ${YELLOW}[5]${NC} VLESS+XHTTP+TLS (H2回源)"
-        echo -e "  ${YELLOW}[6]${NC} VLESS+gRPC+TLS"
-        echo -e "  ${YELLOW}[7]${NC} Trojan+gRPC+TLS"
+        echo -e "  ${YELLOW}[6]${NC} VLESS+XHTTP+TLS (H2回源)"
+        echo -e "  ${YELLOW}[7]${NC} VLESS+gRPC+TLS"
+        echo -e "  ${YELLOW}[8]${NC} Trojan+gRPC+TLS"
         echo -e "  ${CYAN}  ── 其他 ──${NC}"
-        echo -e "  ${YELLOW}[8]${NC} Shadowsocks"
+        echo -e "  ${YELLOW}[9]${NC} VLESS+TCP (明文)"
+        echo -e "  ${YELLOW}[10]${NC} Shadowsocks"
         echo -e "  ${RED}[0]${NC} 返回"
         echo "  ==============================="
-        read -p "请选择 [0-8]: " choice
+        read -p "请选择 [0-10]: " choice
         if [ "$choice" != "0" ] && [ ! -f "$XRAY_BIN" ]; then
             _error "Xray 尚未安装！请先安装 Xray 核心。"
             read -p "按回车键返回..."; continue
@@ -1830,10 +2020,12 @@ _xray_add_node_menu() {
             2) _with_singboxlite_lock _run_xray_transaction _add_vless_grpc_reality ;;
             3) _with_singboxlite_lock _run_xray_transaction _add_trojan_xhttp_reality ;;
             4) _with_singboxlite_lock _run_xray_transaction _add_trojan_grpc_reality ;;
-            5) _with_singboxlite_lock _run_xray_transaction _add_vless_h2_tls ;;
-            6) _with_singboxlite_lock _run_xray_transaction _add_xray_vless_grpc_tls ;;
-            7) _with_singboxlite_lock _run_xray_transaction _add_trojan_grpc_tls ;;
-            8) _with_singboxlite_lock _run_xray_transaction _add_shadowsocks_xray ;;
+            5) _with_singboxlite_lock _run_xray_transaction _add_vless_xhttp_reality ;;
+            6) _with_singboxlite_lock _run_xray_transaction _add_vless_h2_tls ;;
+            7) _with_singboxlite_lock _run_xray_transaction _add_xray_vless_grpc_tls ;;
+            8) _with_singboxlite_lock _run_xray_transaction _add_trojan_grpc_tls ;;
+            9) _with_singboxlite_lock _run_xray_transaction _add_vless_tcp ;;
+            10) _with_singboxlite_lock _run_xray_transaction _add_shadowsocks_xray ;;
             0) return ;;
             *) _error "无效输入" ;;
         esac
@@ -1844,6 +2036,7 @@ _xray_add_node_menu() {
 _initialize_xray_runtime() {
     local listen_fix_status
     _init_xray_config || return 1
+    _ensure_xray_clash_yaml || return 1
     _create_xray_service || return 1
     _check_and_fix_xray_listen
     listen_fix_status=$?

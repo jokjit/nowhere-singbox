@@ -179,4 +179,74 @@ jq -e '."Batch-Nowhere-24444".carrier == "udp"' "$METADATA_FILE" >/dev/null
     fi
 )
 
+# Imported links stay offline and reject malformed credentials or query values.
+parser="$SCRIPT_DIR/parser.sh"
+printf '%s\n' 'vless://11111111-2222-4333-8444-555555555555@edge.test:8443?security=tls&type=ws&sni=front.test&host=front.test&path=%2Frelay' \
+    | MSYS2_ARG_CONV_EXCL=/relay bash "$parser" vless-ws-tls \
+    | jq -e '.server_port == 8443 and .tls.server_name == "front.test" and .transport.headers.Host == "front.test" and .transport.path == "/relay"' >/dev/null
+printf '%s\n' 'https://test:fixture@proxy.test' | bash "$parser" https-proxy \
+    | jq -e '.username == "test" and .server_port == 443 and .tls.enabled' >/dev/null
+printf '%s\n' 'proxy.test:8080:test:fixture' | bash "$parser" https-proxy \
+    | jq -e '.username == "test" and .server_port == 8080 and (has("tls") | not)' >/dev/null
+ss_userinfo=$(printf '%s' '2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==' | base64)
+printf 'ss://%s@proxy.test:8388\n' "$ss_userinfo" | bash "$parser" ss-2022-aes-128-gcm \
+    | jq -e '.method == "2022-blake3-aes-128-gcm" and .server_port == 8388' >/dev/null
+bad_ss_userinfo=$(printf '%s' '2022-blake3-aes-128-gcm:short' | base64)
+if printf 'ss://%s@proxy.test:8388\n' "$bad_ss_userinfo" | bash "$parser" ss-2022-aes-128-gcm >/dev/null 2>&1; then
+    printf 'parser accepted an invalid SS2022 key\n' >&2
+    exit 1
+fi
+
+(
+    . "$SCRIPT_DIR/advanced_relay.sh"
+    RELAY_AUX_DIR="$TEST_ROOT/relay"
+    MAIN_CONFIG_FILE="$RELAY_AUX_DIR/config.json"
+    RELAY_CONFIG_FILE="$RELAY_AUX_DIR/relay.json"
+    RELAY_XRAY_CONFIG="$RELAY_AUX_DIR/xray.json"
+    RELAY_CLASH_YAML="$RELAY_AUX_DIR/clash.yaml"
+    links="$RELAY_AUX_DIR/relay_links.json"
+    mkdir -p "$RELAY_AUX_DIR"
+    printf '%s\n' '{"inbounds":[],"outbounds":[{"tag":"direct"}],"route":{"rules":[],"final":"direct"}}' > "$MAIN_CONFIG_FILE"
+    printf '%s\n' '{"inbounds":[],"outbounds":[],"route":{"rules":[]}}' > "$RELAY_CONFIG_FILE"
+    fake_core() {
+        [ "$1" = check ] && [ "$2" = -c ] && [ "$4" = -c ] || return 1
+        jq -e 'has("inbounds") | not' "$3" >/dev/null && jq -e '. == {route:{}}' "$5" >/dev/null
+    }
+    # Use an executable fixture so the real -x check is exercised as well.
+    SINGBOX_BIN="$RELAY_AUX_DIR/fake-core"
+    export -f fake_core
+    printf '#!/usr/bin/env bash\nfake_core "$@"\n' > "$SINGBOX_BIN"
+    chmod 755 "$SINGBOX_BIN"
+    _check_combined_config
+    jq -e '.outbounds == [{tag:"direct"}] and .route == {final:"direct"}' "$MAIN_CONFIG_FILE" >/dev/null
+
+    printf '%s\n' '{"inbounds":[{"tag":"existing"}],"outbounds":[{"tag":"direct"}],"routing":{"rules":[{"type":"field","outboundTag":"direct"}]}}' > "$RELAY_XRAY_CONFIG"
+    printf '%s\n' '{}' > "$links"
+    printf '%s\n' 'proxies: []' > "$RELAY_CLASH_YAML"
+    cp -- "$RELAY_XRAY_CONFIG" "$RELAY_AUX_DIR/original-xray.json"
+    cp -- "$links" "$RELAY_AUX_DIR/original-links.json"
+    cp -- "$RELAY_CLASH_YAML" "$RELAY_AUX_DIR/original-clash.yaml"
+    YQ_BINARY=false
+    _network_port_conflict() { return 1; }
+    _log_operation() { return 0; }
+    _add_node_to_relay_yaml() { printf '%s\n' 'proxies: [test]' > "$RELAY_CLASH_YAML"; }
+    _relay_xray_service() { return 0; }
+    restart_attempted=false
+    _relay_xray_restart_checked() { restart_attempted=true; return 1; }
+    args=('{"tag":"vless-ws-tls-in-8443","port":8443}' '{"tag":"relay-out-8443"}'
+        vless-ws-tls-in-8443 relay-out-8443 8443 test fixture-link '{}' vless proxy.test 443 vless-ws-tls tcp 443)
+    if _create_xray_direct_relay "${args[@]}" >/dev/null 2>&1; then
+        printf 'relay update unexpectedly succeeded\n' >&2
+        exit 1
+    fi
+    [ "$restart_attempted" = true ]
+    cmp -s "$RELAY_XRAY_CONFIG" "$RELAY_AUX_DIR/original-xray.json"
+    cmp -s "$links" "$RELAY_AUX_DIR/original-links.json"
+    cmp -s "$RELAY_CLASH_YAML" "$RELAY_AUX_DIR/original-clash.yaml"
+    _relay_xray_restart_checked() { return 0; }
+    _create_xray_direct_relay "${args[@]}" >/dev/null
+    jq -e '.inbounds[0].tag == "existing" and .routing.rules[0].outboundTag == "relay-out-8443" and .routing.rules[1].outboundTag == "direct"' "$RELAY_XRAY_CONFIG" >/dev/null
+    jq -e '."vless-ws-tls-in-8443" | .engine == "xray" and .listen_port == 8443 and .client_port == 443' "$links" >/dev/null
+)
+
 printf 'Nowhere and upstream sync source tests passed\n'

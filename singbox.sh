@@ -8704,7 +8704,7 @@ _main_menu() {
             15) _install_or_update_singbox ;;
             16) _install_or_update_xray ;;
             17) _uninstall ;;
-            18) _require_singbox && _advanced_features ;;
+            18) _advanced_features ;;
             19) _xray_features ;;
             0) exit 0 ;;
             *) _error "无效输入，请重试。" ;;
