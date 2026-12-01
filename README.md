@@ -23,6 +23,10 @@ Nowhere 入站使用 TLS 1.3、ALPN `now/1` 和脚本生成的自签证书。创
 
 核心管理菜单显示二进制自身的 `sing-box version` 输出；固定策略使用 `nowhere-latest` 作为归档锁标识。
 
+主菜单 `[13] 更新脚本` 会先下载并校验四个组件，再比较内容。版本号相同也能更新有改动的组件，替换失败会尝试回滚。日常启动和重启会复用已保存的 NTP 探测结果；需要重新选源时，可在主菜单 `[11] → [2]` 手动探测。自定义 NTP 设置不受自动探测影响。
+
+主菜单 `[18]` 的进阶中转支持为兼容的协议选择 sing-box 或 Xray。VLESS WebSocket + TLS 的 Cloudflare 回源入口分别设置本机监听端口和客户端 HTTPS 端口。第三方链接导入支持 VLESS WS + TLS、Shadowsocks 2022 和 HTTP(S) 代理；可用入口和落地组合取决于所选核心。Xray 中转需要预先安装并初始化 Xray。
+
 Lite 脚本组件包括 `singbox.sh`、`advanced_relay.sh`、`parser.sh` 和 `xray_manager.sh`。节点配置及凭据位于 `/usr/local/etc/sing-box`，请按 root 权限运行并妥善保护该目录。
 
 离线检查：
@@ -50,7 +54,9 @@ bash tests/test-singbox-nowhere.sh
 ## 验证
 
 ```sh
-bash -n singbox.sh advanced_relay.sh parser.sh xray_manager.sh tests/test-singbox-nowhere.sh
+for script in singbox.sh advanced_relay.sh parser.sh xray_manager.sh tests/test-singbox-nowhere.sh; do
+  bash -n "$script" || exit 1
+done
 bash tests/test-singbox-nowhere.sh
 ```
 

@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="29"
+export SCRIPT_VERSION="30"
 export DEFAULT_SNI="www.amd.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -441,6 +441,37 @@ _is_pid_file_running_cmd() {
     _is_pid_running_cmd "$pid" "$pattern"
 }
 
+# 兼容上游中转曾使用的旧 Xray PID 路径。
+_direct_xray_pid() {
+    local action="$1" current_file="$2" binary="$3" config="$4"
+    local file pid stopped_pid="" attempt
+    for file in "$current_file" "$XRAY_LEGACY_PID_FILE"; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        IFS= read -r pid < "$file" || continue
+        [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] || continue
+        if [ "$pid" != "$stopped_pid" ]; then
+            # 旧路径也可能由另一套 Xray 使用，必须同时匹配程序、命令和配置文件。
+            cmp -s "/proc/$pid/cmdline" <(printf '%s\0' "$binary" run -c "$config") || continue
+            if [ "$action" = status ]; then
+                printf '%s\n' "$pid"
+                return 0
+            fi
+            kill "$pid" 2>/dev/null || { [ ! -d "/proc/$pid" ] || return 1; }
+            for ((attempt=0; attempt<50; attempt++)); do
+                cmp -s "/proc/$pid/cmdline" <(printf '%s\0' "$binary" run -c "$config") || break
+                sleep 0.1
+            done
+            if ((attempt == 50)); then
+                _error "等待 Xray 进程 $pid 停止超时，已保留 PID 文件 $file"
+                return 1
+            fi
+            stopped_pid="$pid"
+        fi
+        rm -f -- "$file" || return 1
+    done
+    [ "$action" = stop ]
+}
+
 _prepare_singbox_runtime_pid() {
     local legacy_pid_file="/tmp/sing-box.pid"
     mkdir -p "$RUNTIME_DIR" || return 1
@@ -762,8 +793,7 @@ _init_server_ip() {
 _manage_service() {
     local action="$1"
 
-    # NTP 查询失败不等于核心必然退出，但首次查询仍有等待成本。
-    # 先有界探测，再迁移脚本管理的默认配置；容器也可使用进程内时间补偿。
+    # 复用已保存的 NTP 设置，首次初始化时才探测并写入脚本管理项。
     if [[ "$action" == "restart" || "$action" == "start" ]]; then
         _time_prepare_ntp_config || return 1
         _ensure_relay_config || return 1
@@ -1211,16 +1241,22 @@ _time_has_ss2022() {
 }
 
 _time_prepare_ntp_config() {
-    _with_state_lock _time_prepare_ntp_config_locked
+    _with_state_lock _time_prepare_ntp_config_locked "$@"
 }
 
 _time_prepare_ntp_config_locked() {
     [ -s "$CONFIG_FILE" ] || return 0
     local current managed="" wanted server state_file="${SINGBOX_DIR}/time-sync.json"
-    local status="unreachable" tmp old_present
+    local status="unreachable" previous_status="" tmp old_present
     current=$(jq -cS '.ntp // null' "$CONFIG_FILE") || return 1
-    old_present=$(jq -r 'has("ntp")' "$CONFIG_FILE") || return 1
     [ ! -s "$state_file" ] || managed=$(jq -cS '.managed_ntp // null' "$state_file" 2>/dev/null)
+    [ ! -s "$state_file" ] || previous_status=$(jq -r '.last_probe_status // empty' "$state_file" 2>/dev/null)
+    # 首次结果可为已选源或全部不可达。普通操作复用两种结果，修复菜单可强制重选。
+    if [[ "${1:-}" != --force && "$current" != null && "$current" == "$managed" ]] \
+        && [[ "$previous_status" == reachable || "$previous_status" == unreachable ]]; then
+        return 0
+    fi
+
     # 仅迁移无配置、历史默认项或与 sidecar 完全一致的脚本管理项。
     # 用户自定义服务器、间隔、detour 和显式 enabled:false 不被覆盖。
     if [ "$current" != null ] && [ "$current" != "$managed" ] && ! jq -e '
@@ -1236,6 +1272,7 @@ _time_prepare_ntp_config_locked() {
         return 0
     fi
 
+    old_present=$(jq -r 'has("ntp")' "$CONFIG_FILE") || return 1
     wanted='{"enabled":false}'
     for server in time.apple.com time.cloudflare.com time.google.com; do
         if _time_probe_ntp "$server" 123; then
@@ -1265,7 +1302,7 @@ _time_prepare_ntp_config_locked() {
         _info "核心 NTP: ${TIME_PROBE_SOURCE}，每 1 分钟补偿时间；系统偏差约 ${TIME_PROBE_OFFSET} 秒，不写系统时钟。"
     else
         _warn "三个 NTP 时间源均未通过有界探测，暂不启用脚本管理的内置 NTP，避免拖延其他节点启动。"
-        _warn "下次启动/重启或 [11] 修复会重新探测；未校时不等于 SS2022 已可用。"
+        _warn "时间源可达后，请通过主菜单 [11] → [2] 重新探测并修复；SS2022 仍依赖系统时间。"
         _time_has_ss2022 && _warn "检测到 SS2022：系统偏差超过 30 秒时将被拒绝；请使用可达时间源或联系宿主机管理员。"
     fi
     return 0
@@ -1361,6 +1398,7 @@ _time_menu() {
             [ -x "$SINGBOX_BIN" ] && [ -s "$CONFIG_FILE" ] || { _error "请先安装 sing-box 核心及配置"; return 1; }
             read -r -p "会短暂重启 sing-box；保留自定义/显式关闭的 NTP 配置，继续？(y/N): " confirm
             [[ "$confirm" = y || "$confirm" = Y ]] || return 0
+            _time_prepare_ntp_config --force || return 1
             _manage_service restart || return 1
             _time_diagnostics
             ;;
@@ -1712,6 +1750,7 @@ export PID_FILE="${RUNTIME_DIR}/sing-box.pid"
 export CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 export XRAY_RUNTIME_DIR="${RUNTIME_DIR}"
 export XRAY_PID_FILE="${XRAY_RUNTIME_DIR}/xray.pid"
+XRAY_LEGACY_PID_FILE="/run/xray/xray.pid"
 export DEP_STATE_FILE="${SINGBOX_DIR}/dependencies.ok"
 export DEP_STATE_VERSION="20260831-lowmem-1"
 _detect_init_system
@@ -3625,6 +3664,10 @@ _uninstall() {
 
     read -p "$(echo -e ${YELLOW}"确定要执行卸载吗? (y/N): "${NC})" confirm_main
     [[ "$confirm_main" != "y" && "$confirm_main" != "Y" ]] && _info "卸载已取消。" && return
+
+    if [ "$INIT_SYSTEM" = direct ]; then
+        _with_state_lock _direct_xray_pid stop "$XRAY_PID_FILE" /usr/local/bin/xray /usr/local/etc/xray/config.json || return 1
+    fi
 
     # 1. Argo 必须在删除元数据前停止，否则会失去受控 PID 到端口的映射，
     # 留下仍在运行的 cloudflared 进程。
@@ -7933,11 +7976,11 @@ _update_script_locked() {
         return 1
     fi
 
-    local cache_bust downloaded_version script_name script_path script_url stage backup i j
+    local cache_bust downloaded_version fixed_version script_name script_path script_url stage backup i j
     local names=("singbox.sh" "advanced_relay.sh" "parser.sh" "xray_manager.sh")
     local targets=("$SELF_SCRIPT_PATH")
     local urls=()
-    local stages=() backups=() had_original=()
+    local stages=() backups=() had_original=() changed=() changed_names=() replaced=()
     cache_bust=$(date +%s)
     urls+=("${SCRIPT_UPDATE_URL}?v=${cache_bust}")
 
@@ -7954,8 +7997,10 @@ _update_script_locked() {
         script_name=${names[$i]}
         script_path=${targets[$i]}
         script_url=${urls[$i]}
-        mkdir -p "$(dirname "$script_path")" || return 1
-        stage=$(mktemp "$(dirname "$script_path")/.${script_name}.stage.XXXXXX") || return 1
+        if ! mkdir -p "$(dirname "$script_path")" || ! stage=$(mktemp "$(dirname "$script_path")/.${script_name}.stage.XXXXXX"); then
+            rm -f -- "${stages[@]}"
+            return 1
+        fi
         rm -f -- "$stage"
         if ! _download_bash_script_atomic "$script_url" "$stage" "$script_name"; then
             rm -f -- "$stage" "${stages[@]}"
@@ -7978,8 +8023,16 @@ _update_script_locked() {
         return 1
     fi
 
-    # 所有组件都验证成功后再建立回滚副本。任何一个替换失败都会恢复整组文件。
     for i in "${!targets[@]}"; do
+        if [ -x "${targets[$i]}" ] && cmp -s -- "${stages[$i]}" "${targets[$i]}"; then
+            continue
+        fi
+        changed+=("$i")
+        changed_names+=("${names[$i]}")
+    done
+
+    # 所有组件都验证成功后再备份待替换文件。任何一个替换失败都会恢复本次改动。
+    for i in "${changed[@]}"; do
         script_path=${targets[$i]}
         if [ -e "$script_path" ] || [ -L "$script_path" ]; then
             backup=$(mktemp "$(dirname "$script_path")/.${names[$i]}.rollback.XXXXXX") || {
@@ -7990,24 +8043,24 @@ _update_script_locked() {
                 rm -f -- "$backup" "${stages[@]}" "${backups[@]}"
                 return 1
             fi
-            backups+=("$backup")
-            had_original+=(1)
+            backups[$i]="$backup"
+            had_original[$i]=1
         else
-            backups+=("")
-            had_original+=(0)
+            had_original[$i]=0
         fi
     done
 
     local commit_failed=0
-    for i in "${!targets[@]}"; do
+    for i in "${changed[@]}"; do
         if ! chmod 755 "${stages[$i]}" || ! mv -f -- "${stages[$i]}" "${targets[$i]}"; then
             commit_failed=1
             break
         fi
+        replaced+=("$i")
     done
     if [ "$commit_failed" -ne 0 ]; then
         _error "脚本组提交失败，正在恢复更新前的全部组件。"
-        for j in "${!targets[@]}"; do
+        for j in "${replaced[@]}"; do
             if [ "${had_original[$j]}" -eq 1 ] && [ -n "${backups[$j]}" ]; then
                 mv -f -- "${backups[$j]}" "${targets[$j]}" 2>/dev/null || true
             else
@@ -8019,11 +8072,19 @@ _update_script_locked() {
     fi
 
     rm -f -- "${stages[@]}" "${backups[@]}"
-    _success "脚本组件已作为一个事务完成更新：v${SCRIPT_VERSION} -> v${downloaded_version}"
+    if [ "${#changed[@]}" -eq 0 ]; then
+        _info "四个脚本组件内容均无变化（v${downloaded_version}）。"
+    else
+        _success "脚本组件已作为一个事务完成更新：v${SCRIPT_VERSION} -> v${downloaded_version}"
+        _info "已替换组件：${changed_names[*]}"
+    fi
+    fixed_version=$(sed -nE 's/^SINGBOX_FIXED_VERSION="([a-zA-Z0-9][a-zA-Z0-9._-]*)"[[:space:]]*$/\1/p' "$SELF_SCRIPT_PATH" | head -n 1)
+    _info "主脚本：${SELF_SCRIPT_PATH}"
+    _info "固定核心目标：${fixed_version:-未识别到明确版本}"
 
     # yq 是独立工具，不参与脚本文件事务；失败时明确提示，不伪报全部成功。
     if ! _install_yq; then
-        _warning "脚本已更新，但 yq 检查/更新失败，请检查网络后重试。"
+        _warning "yq 检查/更新失败，请检查网络后重试。"
     fi
 
     _info "请重新运行脚本以应用所有变更："
@@ -8180,7 +8241,18 @@ _install_or_update_xray() {
     else
         _info "Xray 核心未安装，正在执行首次安装..."
     fi
-    _do_update_xray
+    _with_state_lock _do_update_xray
+}
+
+_start_direct_xray() {
+    local binary="$1" config="$2" pid
+    mkdir -p "$XRAY_RUNTIME_DIR" && chmod 700 "$XRAY_RUNTIME_DIR" || return 1
+    rm -f -- "$XRAY_PID_FILE" || return 1
+    nohup "$binary" run -c "$config" >> /var/log/xray.log 2>&1 8>&- 9>&- 219>&- &
+    pid=$!
+    printf '%s\n' "$pid" > "$XRAY_PID_FILE" || { kill "$pid" 2>/dev/null; return 1; }
+    sleep 1
+    _direct_xray_pid status "$XRAY_PID_FILE" "$binary" "$config" >/dev/null || { rm -f -- "$XRAY_PID_FILE"; return 1; }
 }
 
 # 执行 Xray 核心的安装/更新 (内联实现，避免依赖 xray_manager.sh 的 source)
@@ -8275,43 +8347,28 @@ _do_update_xray() {
     [ -f "${tmp_dir}/geosite.dat" ] && mv -f "${tmp_dir}/geosite.dat" "$xray_dir/"
 
     _create_xray_service_from_main
-    local service_ok="true"
+    local service_ok="true" direct_stopped=false
     if [ "$INIT_SYSTEM" == "systemd" ]; then
         if [ "$is_first_install" = true ] || systemctl is-active xray >/dev/null 2>&1; then systemctl reset-failed xray >/dev/null 2>&1 || true; systemctl restart xray 8>&- 9>&- 219>&- || service_ok="false"; fi
     elif [ "$INIT_SYSTEM" == "openrc" ]; then
         if [ "$is_first_install" = true ] || rc-service xray status >/dev/null 2>&1; then rc-service xray restart 8>&- 9>&- 219>&- || service_ok="false"; fi
     elif [ "$INIT_SYSTEM" == "direct" ]; then
-        mkdir -p "$XRAY_RUNTIME_DIR" && chmod 700 "$XRAY_RUNTIME_DIR" || service_ok="false"
-        if [ "$service_ok" = "true" ]; then
-            if [ -s "$XRAY_PID_FILE" ]; then
-                local xray_pid
-                xray_pid=$(cat "$XRAY_PID_FILE" 2>/dev/null)
-                _is_pid_running_cmd "$xray_pid" "$xray_bin" && kill "$xray_pid" 2>/dev/null
-            fi
-            rm -f "$XRAY_PID_FILE"
-            nohup "$xray_bin" run -c "${xray_dir}/config.json" >> /var/log/xray.log 2>&1 8>&- 9>&- 219>&- &
-            echo $! > "$XRAY_PID_FILE"
-            chmod 600 "$XRAY_PID_FILE" 2>/dev/null || true
-            sleep 1
-            _is_pid_file_running_cmd "$XRAY_PID_FILE" "$xray_bin" || service_ok="false"
+        if _direct_xray_pid stop "$XRAY_PID_FILE" "$xray_bin" "${xray_dir}/config.json"; then
+            direct_stopped=true
+            _start_direct_xray "$xray_bin" "${xray_dir}/config.json" || service_ok=false
+        else
+            service_ok=false
         fi
     fi
 
     if [ "$service_ok" != "true" ]; then
         _error "Xray 新核心启动失败，正在恢复旧核心。"
         if [ "$had_old" = "true" ] && [ -s "$backup_xray" ]; then mv -f "$backup_xray" "$xray_bin"; else rm -f "$xray_bin"; fi
-        rm -f "$XRAY_PID_FILE"
         if [ "$had_old" = "true" ] && [ "$INIT_SYSTEM" = "systemd" ]; then systemctl restart xray >/dev/null 2>&1 || true; fi
         if [ "$had_old" = "true" ] && [ "$INIT_SYSTEM" = "openrc" ]; then rc-service xray restart >/dev/null 2>&1 || true; fi
-        if [ "$had_old" = "true" ] && [ "$INIT_SYSTEM" = "direct" ]; then
-            mkdir -p "$XRAY_RUNTIME_DIR" && chmod 700 "$XRAY_RUNTIME_DIR" 2>/dev/null || true
-            nohup "$xray_bin" run -c "${xray_dir}/config.json" >> /var/log/xray.log 2>&1 8>&- 9>&- 219>&- &
-            echo $! > "$XRAY_PID_FILE"
-            chmod 600 "$XRAY_PID_FILE" 2>/dev/null || true
-            sleep 1
-            if ! _is_pid_file_running_cmd "$XRAY_PID_FILE" "$xray_bin"; then
+        if [ "$had_old" = true ] && [ "$direct_stopped" = true ]; then
+            if ! _start_direct_xray "$xray_bin" "${xray_dir}/config.json"; then
                 _error "旧 Xray 核心已恢复，但 direct 模式重新启动失败，请检查 /var/log/xray.log。"
-                rm -f "$XRAY_PID_FILE"
             fi
         fi
         rm -rf "$tmp_dir"
@@ -8574,7 +8631,7 @@ _main_menu() {
                     xray_status="${YELLOW}○ 已停止${NC}"
                 fi
             elif [ "$INIT_SYSTEM" == "direct" ]; then
-                if _is_pid_file_running_cmd "$XRAY_PID_FILE" /usr/local/bin/xray; then
+                if _direct_xray_pid status "$XRAY_PID_FILE" /usr/local/bin/xray /usr/local/etc/xray/config.json >/dev/null; then
                     xray_status="${GREEN}● 运行中${NC}"
                 else
                     xray_status="${YELLOW}○ 已停止${NC}"
@@ -8647,7 +8704,7 @@ _main_menu() {
             15) _install_or_update_singbox ;;
             16) _install_or_update_xray ;;
             17) _uninstall ;;
-            18) _require_singbox && _advanced_features ;;
+            18) _advanced_features ;;
             19) _xray_features ;;
             0) exit 0 ;;
             *) _error "无效输入，请重试。" ;;
@@ -9410,7 +9467,7 @@ main() {
             config_updated=true
         fi
 
-        # 新旧配置均按能力探测选择核心 NTP，不按 Podman/LXC 名称禁用。
+        # 兼容旧版默认配置：缺少初始化记录时补做一次 NTP 探测。
         local ntp_before ntp_after
         ntp_before=$(jq -cS '.ntp // null' "$CONFIG_FILE")
         _time_prepare_ntp_config || { _error "时间补偿配置准备失败"; return 1; }
